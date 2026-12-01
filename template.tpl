@@ -1597,7 +1597,7 @@ const getUrl = require('getUrl');
 const callLater = require('callLater');
 const generateRandom = require('generateRandom');
 const localStorage = require('localStorage');
-const templateVersion = 8.01;
+const templateVersion = 8.02;
 
 const event_id = getTimestampMillis().toString();
 let providersToRun = countConfiguredProviders();
@@ -3401,6 +3401,11 @@ function fireCapiEvent() {
       data_processing_options_country: data.data_processing_options_country,
       data_processing_options_state: data.data_processing_options_state
     }];
+
+    const opprefCookie = getCookieValues('__oppref');
+    if (opprefCookie.length > 0 && opprefCookie[0]) {
+      eventData[0].user_data.oppref = opprefCookie[0];  // openai tracking cookie
+    }
 
     if (pixels.length > 1) {
       eventData[0].custom_data_per_provider = customDataPerProvider;
@@ -5375,6 +5380,10 @@ ___WEB_PERMISSIONS___
               {
                 "type": 1,
                 "string": "_uetvid"
+              },
+              {
+                "type": 1,
+                "string": "__oppref"
               }
             ]
           }
@@ -5943,4 +5952,4 @@ scenarios:
 
 ___NOTES___
 
-Version 8.01
+Version 8.02
