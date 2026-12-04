@@ -1022,7 +1022,8 @@ ___TEMPLATE_PARAMETERS___
 "displayName": "Property name",
 "name": "propertyName",
 "type": "TEXT",
-"isUnique": false
+"isUnique": false,
+"help": "Names starting with \"user_data.\" (e.g. \"user_data.em\") override that user data field for the selected provider, and an empty value prevents the field from being sent to it."
 },
 {
 "defaultValue": "",
@@ -1597,7 +1598,7 @@ const getUrl = require('getUrl');
 const callLater = require('callLater');
 const generateRandom = require('generateRandom');
 const localStorage = require('localStorage');
-const templateVersion = 8.02;
+const templateVersion = 8.03;
 
 const event_id = getTimestampMillis().toString();
 let providersToRun = countConfiguredProviders();
@@ -2065,11 +2066,70 @@ eventParameters = {};
 break;
 }
 
+// not every provider reads customProperties, but all of them must get the user_data overrides
+if (getType(eventParameters.user_data) === 'undefined') {
+const userDataOverrides = getCustomData(['customProperties'], pixelType).user_data;
+if (getType(userDataOverrides) !== 'undefined') {
+eventParameters.user_data = userDataOverrides;
+}
+}
+
 return eventParameters;
+}
+
+function splitUserDataOverrides(eventParameters) {
+let parameters = {};
+
+Object.keys(eventParameters).forEach(key => {
+if (key !== 'user_data') {
+parameters[key] = eventParameters[key];
+}
+});
+
+return {
+eventParameters: parameters,
+userData: getUserData(eventParameters.user_data),
+};
+}
+
+// an empty override means the field must not be sent to that provider
+function getUserData(userDataOverrides) {
+const userDataFields = ['em', 'ph', 'fn', 'ln', 'db', 'ge', 'ct', 'st', 'zp', 'country', 'external_id'];
+let userData = {};
+
+userDataFields.forEach(field => {
+userData[field] = data[field];
+});
+
+return applyUserDataOverrides(userData, userDataOverrides);
+}
+
+function applyUserDataOverrides(userData, userDataOverrides) {
+if (getType(userDataOverrides) !== 'object') {
+return userData;
+}
+
+Object.keys(userDataOverrides).forEach(field => {
+userData[field] = isEmptyValue(userDataOverrides[field]) ? undefined : userDataOverrides[field];
+});
+
+return userData;
+}
+
+function isEmptyValue(value) {
+return value === '' || getType(value) === 'undefined' || getType(value) === 'null';
+}
+
+function formatPhoneNumber(phone) {
+return phone && phone.indexOf('+') === -1 ? phoneToE164(phone) : phone;
 }
 
 function hashIfNeeded(val) {
 return data.hashData ? hash(val) : val;
+}
+
+function isSha256(value) {
+return getType(value) === 'string' && !!value.match('^[a-fA-F0-9]{64}$');
 }
 
 function hash(valueToHash) {
@@ -2087,6 +2147,7 @@ case 'function':
 case 'boolean':
 return valueToHash;
 case 'string':
+if (isSha256(valueToHash)) return valueToHash.toLowerCase();
 return sha256(valueToHash.toLowerCase().trim());
 case 'number':
 return sha256(makeString(valueToHash));
@@ -2154,17 +2215,22 @@ params.page_path = "";
 params.gc = data.currency;
 params.gv = data.value;
 
-if (data.em || data.ph) {
-params.pid = "";
-if (data.em) {
-params.pid += "em=" + hashIfNeeded(data.em);
-}
-if (data.ph) {
-params.pid += (params.pid.length > 0 ? '&' : '') + "ph=" + hashIfNeeded(phoneToE164(data.ph));
-}
+return params;
 }
 
-return params;
+function getMicrosoftPid(userData) {
+if (!userData.em && !userData.ph) {
+return undefined;
+}
+
+let pid = "";
+if (userData.em) {
+pid += "em=" + hashIfNeeded(userData.em);
+}
+if (userData.ph) {
+pid += (pid.length > 0 ? '&' : '') + "ph=" + hashIfNeeded(phoneToE164(userData.ph));
+}
+return pid;
 }
 
 function setupPinterestEventData() {
@@ -2322,7 +2388,9 @@ function fireMicrosoftPixel () {
     let eventName = getEventName("microsoftads");
 
     // Add event_id in case it's set up
-    const event = getPixelEventParameters("microsoftads");
+    const pixelEvent = splitUserDataOverrides(getPixelEventParameters("microsoftads"));
+    const event = pixelEvent.eventParameters;
+    event.pid = getMicrosoftPid(pixelEvent.userData);
     event.mid = data.event_id === 'autogenerate' ? event_id : data.ownEventId;
     event.evt = eventName === 'PageView' ? 'pageLoad' : 'custom';
     if(eventName !== 'PageView') {
@@ -2375,8 +2443,8 @@ function fireQuoraPixel () {
     return copyFromWindow('qp');
   }
 
-  function getAdvancedMatchingData () {
-    return translateFields({}, data, {
+  function getAdvancedMatchingData (userData) {
+    return translateFields({}, userData, {
       'em' : "email",
     });
   }
@@ -2390,14 +2458,15 @@ function fireQuoraPixel () {
     }
 
     // Add event_id in case it's set up
-    const event = getPixelEventParameters("quora");
+    const pixelEvent = splitUserDataOverrides(getPixelEventParameters("quora"));
+    const event = pixelEvent.eventParameters;
     if (data.event_id) {
       event.event_id = data.event_id === 'autogenerate' ? event_id : data.ownEventId;
     } else {
       event.event_id = event_id;
     }
 
-    const matchingData = getAdvancedMatchingData();
+    const matchingData = getAdvancedMatchingData(pixelEvent.userData);
 
     data.quora_pixels.forEach((pixel, i) => {
       qp('init', pixel.pixelId.split("|")[1], matchingData);
@@ -2418,8 +2487,8 @@ function fireSnapchatPixel () {
   const snaptr = getSnaptr();
 
   // https://businesshelp.snapchat.com/s/article/pixel-direct-implementation?language=en_US
-  function getAdvancedMatchingData () {
-    return translateFields({}, data, {
+  function getAdvancedMatchingData (userData) {
+    return translateFields({}, userData, {
       'em' : "user_hashed_email",
       'ph' : "user_hashed_phone_number",
       'fn' : "firstname",
@@ -2434,13 +2503,14 @@ function fireSnapchatPixel () {
     const eventName = getEventName("snapchat");
 
     // Add event_id in case it's set up
-    const event = getPixelEventParameters("snapchat");
+    const pixelEvent = splitUserDataOverrides(getPixelEventParameters("snapchat"));
+    const event = pixelEvent.eventParameters;
     if (data.event_id) {
       event.client_dedup_id = data.event_id === 'autogenerate' ? event_id : data.ownEventId;
     } else {
       event.client_dedup_id = event_id;
     }
-    const matchingData = getAdvancedMatchingData();
+    const matchingData = getAdvancedMatchingData(pixelEvent.userData);
 
     data.snapchat_pixels.forEach((pixel, i) => {
       const pixelKey = pixel.pixelId + "-snapchat";
@@ -2495,7 +2565,7 @@ function fireLinkedinPixel () {
 
     data.linkedin_pixels.forEach((pixel, i) => {
       // Add event_id in case it's set up
-      const event = getPixelEventParameters("linkedin");
+      const event = splitUserDataOverrides(getPixelEventParameters("linkedin")).eventParameters;
       if (data.event_id) {
         event.event_id = data.event_id === 'autogenerate' ? event_id : data.ownEventId;
       } else {
@@ -2560,7 +2630,7 @@ function firePinterestPixel () {
       }
 
       // Add event_id in case it's set up
-      const event = getPixelEventParameters("pinterest");
+      const event = splitUserDataOverrides(getPixelEventParameters("pinterest")).eventParameters;
       if (data.event_id) {
         event.event_id = data.event_id === 'autogenerate' ? event_id : data.ownEventId;
       } else {
@@ -2606,14 +2676,17 @@ function fireSpotifyPixel () {
         setInWindow('_spdt_gtm_ids', initIds, true);
       }
 
-      if (data.em || data.ph) {
+      const pixelEvent = splitUserDataOverrides(getPixelEventParameters("spotify"));
+      const userData = pixelEvent.userData;
+
+      if (userData.em || userData.ph) {
         spdt('alias', {
-          email: data.em,
-          phone_number: data.ph && data.ph.indexOf('+') === -1 ? phoneToE164(data.ph) : data.ph,
+          email: userData.em,
+          phone_number: formatPhoneNumber(userData.ph),
         });
       }
 
-      let eventData = getPixelEventParameters("spotify");
+      let eventData = pixelEvent.eventParameters;
       eventData.event_id = !data.event_id || data.event_id === 'autogenerate' ? event_id : data.ownEventId;
       spdt(eventName, eventData);
     });
@@ -2892,10 +2965,13 @@ function fireTikTokPixel () {
         setInWindow('_ttq_gtm_ids', initIds, true);
       }
 
-      if (data.em || data.ph) {
+      const pixelEvent = splitUserDataOverrides(getPixelEventParameters("tiktok"));
+      const userData = pixelEvent.userData;
+
+      if (userData.em || userData.ph) {
         ttq.identify({
-          email: data.em,
-          phone_number: data.ph && data.ph.indexOf('+') === -1 ? phoneToE164(data.ph) : data.ph,
+          email: userData.em,
+          phone_number: formatPhoneNumber(userData.ph),
         });
       }
 
@@ -2903,12 +2979,12 @@ function fireTikTokPixel () {
       // Add event_id in case it's set up
 
       if (data.event_id) {
-        ttq.track(eventName, getPixelEventParameters("tiktok"), {
+        ttq.track(eventName, pixelEvent.eventParameters, {
           event_id: data.event_id === 'autogenerate' ? event_id : data.ownEventId,
           pixel_code: pixel.pixelId,
         });
       } else {
-        ttq.track(eventName, getPixelEventParameters("tiktok"), {
+        ttq.track(eventName, pixelEvent.eventParameters, {
           event_id: !data.event_id || data.event_id === 'autogenerate' ? event_id : data.ownEventId,
           pixel_code: pixel.pixelId,
         });
@@ -2990,6 +3066,8 @@ function firePixelEvent() {
   const initIds = copyFromWindow('_fbq_gtm_ids') || [];
 
   data.pixels.forEach(pixel => {
+    const pixelEvent = splitUserDataOverrides(getPixelEventParameters("fb"));
+
     // Initialize each ID if not done already
     if (initIds.indexOf(pixel.pixelId) === -1) {
       // Handle automatic configuration
@@ -2998,7 +3076,7 @@ function firePixelEvent() {
       }
 
       // Initialize pixel and store in global array
-      fbq('init', pixel.pixelId, getAdvancedMatchingData());
+      fbq('init', pixel.pixelId, getAdvancedMatchingData(pixelEvent.userData));
       initIds.push(pixel.pixelId);
       setInWindow('_fbq_gtm_ids', initIds, true);
     }
@@ -3006,9 +3084,9 @@ function firePixelEvent() {
     // Call the fbq() method with the parameters defined earlier
     // Add event_id in case it's set up
     if (data.event_id) {
-      fbq(command, pixel.pixelId, eventName, getPixelEventParameters("fb"), {eventID: data.event_id === 'autogenerate' ? event_id : data.ownEventId});
+      fbq(command, pixel.pixelId, eventName, pixelEvent.eventParameters, {eventID: data.event_id === 'autogenerate' ? event_id : data.ownEventId});
     } else {
-      fbq(command, pixel.pixelId, eventName, getPixelEventParameters("fb"));
+      fbq(command, pixel.pixelId, eventName, pixelEvent.eventParameters);
     }
   });
 
@@ -3042,18 +3120,18 @@ function firePixelEvent() {
     return copyFromWindow('fbq');
   }
 
-  function getAdvancedMatchingData() {
-    let userData = {};
+  function getAdvancedMatchingData(userData) {
+    let matchingData = {};
 
     const fieldsToAdd = ['em', 'ph', 'fn', 'ln', 'db', 'ge', 'ct', 'st', 'zp', 'country', 'external_id'];
 
     fieldsToAdd.forEach(field => {
-      if (data[field] === undefined) return;
+      if (userData[field] === undefined) return;
 
-      userData[field] = data[field];
+      matchingData[field] = userData[field];
     });
 
-    return userData;
+    return matchingData;
   }
 
   function handlePixelUnsuccessfullyFired() {
@@ -3088,10 +3166,12 @@ function getCustomData (customDataFields, pixelType) {
     if (getType(data[field]) === "undefined" || getType(data[field]) === 'function') return;
 
     if (field === 'customProperties') {
-      data[field].forEach(property => {
-        if (property.provider === pixelType || property.provider === 'all') {
-          customData[property.propertyName] = property.propertyValue;
-        }
+      // provider specific properties are applied last so they override the 'all' ones
+      const allProperties = data[field].filter(property => property.provider === 'all');
+      const providerProperties = data[field].filter(property => property.provider === pixelType);
+
+      allProperties.concat(providerProperties).forEach(property => {
+        setCustomProperty(customData, property.propertyName, property.propertyValue);
       });
     } else {
       customData[field] = data[field];
@@ -3107,6 +3187,22 @@ function getCustomData (customDataFields, pixelType) {
   }
 
   return customData;
+}
+
+// "user_data.em" is stored as customData.user_data.em
+function setCustomProperty(customData, propertyName, propertyValue) {
+  const userDataPrefix = 'user_data.';
+
+  if (propertyName.indexOf(userDataPrefix) !== 0) {
+    customData[propertyName] = propertyValue;
+    return;
+  }
+
+  if (getType(customData.user_data) !== 'object') {
+    customData.user_data = {};
+  }
+
+  customData.user_data[propertyName.slice(userDataPrefix.length)] = propertyValue;
 }
 
 function getPendingRequests() {
@@ -3351,6 +3447,8 @@ function fireCapiEvent() {
     storeAMPIds();
     fillUserDataFromFB();
 
+    const mainProviderCustomData = customDataPerProvider[pixels[0].type];
+
     let eventData = [{
       event_name: data.event_name === 'customEvent' ? data.customEventName : data.event_name,
       event_time: Math.floor(getTimestampMillis() / 1000),
@@ -3390,7 +3488,7 @@ function fireCapiEvent() {
         tz: platformSpecs.tz,
       },
       container_ids: platformSpecs.containers,
-      custom_data: customDataPerProvider[pixels[0].type],
+      custom_data: splitUserDataOverrides(mainProviderCustomData).eventParameters,
       event_source_url: getUrl(),
       amp: getAMPIds(),
       referrer: getReferrerUrl(),
@@ -3407,8 +3505,11 @@ function fireCapiEvent() {
       eventData[0].user_data.oppref = opprefCookie[0];  // openai tracking cookie
     }
 
+    // with several providers, the server applies each custom_data_per_provider user_data
     if (pixels.length > 1) {
       eventData[0].custom_data_per_provider = customDataPerProvider;
+    } else {
+      applyUserDataOverrides(eventData[0].user_data, mainProviderCustomData.user_data);
     }
 
     return {
@@ -5936,20 +6037,20 @@ scenarios:
 - name: Pinterest Pixel
   code: "const mockData = {\n  event_name: \"pagevisit\",\n  fireMethod: \"onlyPixel\"\
     ,\n  event_id: 1135,\n  ownEventId: 1135,\n  pinterest_pixels: [{\n    pixelId:\
-\ \"11111\"\n  }]\n  \n};\n\nrunCode(mockData);\n\nassertApi('copyFromWindow').wasCalledWith('pintrk');\n\
+    \ \"11111\"\n  }]\n  \n};\n\nrunCode(mockData);\n\nassertApi('copyFromWindow').wasCalledWith('pintrk');\n\
     assertApi('createArgumentsQueue').wasCalledWith('pintrk', 'pintrk.queue');\n\n"
 - name: Linkedin Pixel
   code: "const mockData = {\n  event_name: \"Purchase\",\n  fireMethod: \"onlyPixel\"\
     ,\n  event_id: 1135,\n  ownEventId: 1135,\n  linkedin_pixels: [{\n    pixelId:\
-\ \"11111\"\n  }]\n  \n};\n\nrunCode(mockData);\n\nassertApi('copyFromWindow').wasCalledWith('lintrk');\n\
+    \ \"11111\"\n  }]\n  \n};\n\nrunCode(mockData);\n\nassertApi('copyFromWindow').wasCalledWith('lintrk');\n\
     \n"
 - name: Snapchat Pixel
   code: "const mockData = {\n  event_name: \"Purchase\",\n  fireMethod: \"onlyPixel\"\
     ,\n  event_id: 1135,\n  ownEventId: 1135,\n  snapchat_pixels: [{\n    pixelId:\
-\ \"11111\"\n  }]\n  \n};\n\nrunCode(mockData);\n\nassertApi('copyFromWindow').wasCalledWith('snaptr');\n\
+    \ \"11111\"\n  }]\n  \n};\n\nrunCode(mockData);\n\nassertApi('copyFromWindow').wasCalledWith('snaptr');\n\
     assertApi('createArgumentsQueue').wasCalledWith('snaptr', 'snaptr.queue');\n\n"
 
 
 ___NOTES___
 
-Version 8.02
+Version 8.03
