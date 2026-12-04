@@ -16,10 +16,13 @@ homepage: "https://www.adsmurai.com"
 documentation: "https://github.com/Adsmurai-Google-Tag-Manager-Templates/adsmurai-facebook-pixel-and-conversions-api"
 versions:
   # Latest version
+  - sha: 5ef2047250f5cdec88744243a150260a226116d3
+    changeNotes: v8.03
+      Ability to customize user data sent to each provider and avoid hashing already hashed data
+  # Older versions
   - sha: 073eb3b311dbf444b99fcfb86c55b81bb7695c03
     changeNotes: v8.02
       OpenAI - Send oppref cookie to CAPI
-  # Older versions
   - sha: 922e43233a89ec85b62ead7985171a9019c03752
     changeNotes: v8.01
       OpenAI - Follow latest format changes
