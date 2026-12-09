@@ -761,6 +761,21 @@ ___TEMPLATE_PARAMETERS___
 },
 {
 "type": "CHECKBOX",
+"name": "resendPendingRequests",
+"checkboxText": "Resend unacknowledged events",
+"simpleValueType": true,
+"defaultValue": true,
+"help": "Events are stored in the browser's localStorage until the server acknowledges them. If the page is left before the answer arrives, the request fails or the server answers with a temporary error (429 or 5xx), the event is sent again the next time the tag fires on another page: up to 5 attempts, within 24 hours.",
+"enablingConditions": [
+{
+"paramName": "serverSetup",
+"paramValue": "serverlessTracking",
+"type": "EQUALS"
+}
+]
+},
+{
+"type": "CHECKBOX",
 "name": "ignoreGTMMSR",
 "checkboxText": "Don't fire events if url is gtm-msr.appspot.com",
 "simpleValueType": true,
@@ -1598,7 +1613,16 @@ const getUrl = require('getUrl');
 const callLater = require('callLater');
 const generateRandom = require('generateRandom');
 const localStorage = require('localStorage');
-const templateVersion = 8.03;
+const templateVersion = 8.04;
+const PENDING_REQUESTS_KEY = "_ot_pending_requests";
+const SENT_REQUEST_IDS_KEY = "ot-sent-request-ids";
+const PENDING_REQUEST_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const MAX_PENDING_REQUESTS = 20;
+const MAX_SEND_ATTEMPTS = 5;
+const TOO_MANY_REQUESTS_STATUS = 429;
+const SERVER_ERROR_STATUS = 500;
+// tags saved before this option existed have no value for it: keep resending for them
+const shouldResendPendingRequests = data.resendPendingRequests !== false;
 
 const event_id = getTimestampMillis().toString();
 let providersToRun = countConfiguredProviders();
@@ -1731,9 +1755,6 @@ fireOpenAiPixel();
 }
 }
 
-// get the current list before fireCapiEvent adds a new entry
-const pendingRequests = getPendingRequests();
-
 if (data.fireMethod === 'onlyCapi' || data.fireMethod === 'both') {
 const userForgotOwnServerUrl = data.serverSetup === "ownServer" && !data.serverGtmUrl;
 const userForgotSTApiKey = data.serverSetup === "serverlessTracking" && !data.stApiKey;
@@ -1751,7 +1772,9 @@ fireCapiEvent();
 }
 }
 
-processPendingRequests(pendingRequests);
+if (shouldResendPendingRequests) {
+resendPendingRequests();
+}
 }
 
 if (data.useEcommerceData || data.tiktok_pixels) {
@@ -3205,54 +3228,86 @@ function setCustomProperty(customData, propertyName, propertyValue) {
   customData.user_data[propertyName.slice(userDataPrefix.length)] = propertyValue;
 }
 
-function getPendingRequests() {
-  const key = "_ot_pending_requests";
-  let pendingRequests = localStorage.getItem(key);
-
-  if (!pendingRequests) {
-    return [];
-  }
-  pendingRequests = JSON.parse(pendingRequests);
-  return pendingRequests;
+function getEventsUrl() {
+  return data.stSubdomain ? data.stSubdomain + "/v1.0/events" : undefined;
 }
 
-function processPendingRequests(pendingRequests) {
-  if (!pendingRequests) {
+function isUsablePendingRequest(request, now) {
+  if (getType(request) !== 'object' || !request.id) return false;
+  return now - request.ts < PENDING_REQUEST_MAX_AGE_MS && request.attempts < MAX_SEND_ATTEMPTS;
+}
+
+// drops entries that are expired, out of attempts, corrupt or in the format previous versions stored
+function readPendingRequests() {
+  const storedValue = localStorage.getItem(PENDING_REQUESTS_KEY);
+  if (!storedValue) return [];
+
+  const pendingRequests = JSON.parse(storedValue);
+  if (getType(pendingRequests) !== 'array') return [];
+
+  const now = getTimestampMillis();
+  return pendingRequests.filter((request) => isUsablePendingRequest(request, now));
+}
+
+function writePendingRequests(pendingRequests) {
+  if (pendingRequests.length === 0) {
+    localStorage.removeItem(PENDING_REQUESTS_KEY);
     return;
   }
+  localStorage.setItem(PENDING_REQUESTS_KEY, JSON.stringify(pendingRequests.slice(-MAX_PENDING_REQUESTS)));
+}
 
-  const semaphoreKey = "pending-processing";
-  if (templateStorage.getItem(semaphoreKey)) {
-    return;
-  }
-  templateStorage.setItem(semaphoreKey, true);
+function addPendingRequest(request) {
+  const pendingRequests = readPendingRequests();
+  pendingRequests.push(request);
+  writePendingRequests(pendingRequests);
+}
 
-  injectSDK(function() {
-    for(const body of pendingRequests) {
-      callInWindow('adsmuraiSDK.post', data.stApiKey, body, data.stSubdomain ? data.stSubdomain + "/v1.0/events" : undefined, function(response) {
-        removeTrackedRequest(body);
-      }, function(response) {
-        removeTrackedRequest(body);
-      });
-    }
+function removePendingRequest(requestId) {
+  writePendingRequests(readPendingRequests().filter((request) => request.id !== requestId));
+}
+
+// templateStorage lives as long as the page and is shared by every tag using this template
+function getRequestIdsSentOnThisPage() {
+  return templateStorage.getItem(SENT_REQUEST_IDS_KEY) || [];
+}
+
+function markRequestAsSentOnThisPage(requestId) {
+  const sentRequestIds = getRequestIdsSentOnThisPage().slice();
+  sentRequestIds.push(requestId);
+  templateStorage.setItem(SENT_REQUEST_IDS_KEY, sentRequestIds);
+}
+
+function isRetryableStatus(status) {
+  return status === TOO_MANY_REQUESTS_STATUS || status >= SERVER_ERROR_STATUS;
+}
+
+// network errors and retryable statuses keep the request stored, to be resent on a later page
+function sendPendingRequest(request) {
+  markRequestAsSentOnThisPage(request.id);
+  callInWindow('adsmuraiSDK.post', data.stApiKey, request.body, getEventsUrl(), function(response) {
+    if (response && isRetryableStatus(response.status)) return;
+    removePendingRequest(request.id);
   });
 }
 
-function removeTrackedRequest(body) {
-  const key = "_ot_pending_requests";
-  let pendingRequests = localStorage.getItem(key);
-  if (!pendingRequests) {
-    return;
-  }
-  pendingRequests = JSON.parse(pendingRequests);
-  const requestKey = JSON.stringify(body);
-  for (let i = 0; i < 9; i++) {
-    if (JSON.stringify(pendingRequests[i]) === requestKey) {
-      pendingRequests.splice(i ,1);
-      localStorage.setItem(key, JSON.stringify(pendingRequests));
-      break;
-    }
-  }
+// requests sent on this page are still waiting for their answer: only resend those from earlier pages
+function resendPendingRequests() {
+  const sentRequestIds = getRequestIdsSentOnThisPage();
+  const isFromEarlierPage = (request) => sentRequestIds.indexOf(request.id) === -1;
+  const pendingRequests = readPendingRequests();
+  const requestsToResend = pendingRequests.filter(isFromEarlierPage);
+
+  requestsToResend.forEach((request) => {
+    request.attempts++;
+  });
+  writePendingRequests(pendingRequests);
+
+  if (requestsToResend.length === 0) return;
+
+  injectSDK(function() {
+    requestsToResend.forEach(sendPendingRequest);
+  });
 }
 
 function fireCapiEvent() {
@@ -3332,33 +3387,20 @@ function fireCapiEvent() {
       return;
     }
 
-    trackRequest(body);
-
-    callInWindow('adsmuraiSDK.post', data.stApiKey, body, data.stSubdomain ? data.stSubdomain + "/v1.0/events" : undefined, function(response) {
-      removeTrackedRequest(body);
-    }, function(response) {
-      removeTrackedRequest(body);
-    });
+    if (shouldResendPendingRequests) {
+      const request = {
+        id: event_id + '-' + generateRandom(0, 999999999),
+        body: body,
+        ts: getTimestampMillis(),
+        attempts: 1
+      };
+      addPendingRequest(request);
+      sendPendingRequest(request);
+    } else {
+      callInWindow('adsmuraiSDK.post', data.stApiKey, body, getEventsUrl());
+    }
 
     handleCapiSuccessfullyFired();
-  }
-
-  function trackRequest(body) {
-    const key = "_ot_pending_requests";
-    let pendingRequests = localStorage.getItem(key);
-
-    if (pendingRequests) {
-      pendingRequests = JSON.parse(pendingRequests);
-    } else {
-      pendingRequests = [];
-    }
-    for(const entry of pendingRequests) {
-      if (JSON.stringify(entry) === JSON.stringify(body)) {
-        return;
-      }
-    }
-    pendingRequests.push(body);
-    localStorage.setItem(key, JSON.stringify(pendingRequests));
   }
 
   function fillUserDataFromFB () {
@@ -6053,4 +6095,4 @@ scenarios:
 
 ___NOTES___
 
-Version 8.03
+Version 8.04
